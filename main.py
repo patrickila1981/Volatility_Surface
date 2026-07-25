@@ -1,6 +1,8 @@
-# main.py
+"""Data fetching and preprocessing pipeline for options data."""
+
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
+from typing import Optional
 
 import numpy as np
 import pandas as pd
@@ -9,8 +11,7 @@ import yfinance as yf
 
 import functions as f
 
-# Columns produced by the implied-volatility step (kept as a constant so an
-# empty result still has the right schema for downstream code).
+# Schema for implied volatility results - ensures consistent columns even when empty
 IV_COLUMNS = [
     "ContractSymbol", "StrikePrice", "TimeToExpiry", "ImpliedVolatility",
     "OptionType", "Expiration", "Volume", "OpenInterest", "SpreadPct",
@@ -18,12 +19,21 @@ IV_COLUMNS = [
 
 
 @st.cache_data(show_spinner="Fetching spot price…", ttl=900)
-def get_stock_data(ticker_symbol="SPY", period="5d"):
+def get_stock_data(
+    ticker_symbol: str = "SPY", 
+    period: str = "5d"
+) -> tuple[pd.DataFrame, float]:
     """Fetch recent price history and derive the spot price.
 
-    Cached per (ticker, period) for 15 min. A single ``history`` call covers
-    both needs, so the old duplicate 1d request is gone. Raises ValueError on
-    an unknown / empty ticker so callers can show a friendly message.
+    Args:
+        ticker_symbol: Stock ticker symbol
+        period: Yahoo Finance history period parameter
+
+    Returns:
+        Tuple of (spot_prices DataFrame, current spot_price float)
+
+    Raises:
+        ValueError: If no price data is available for the ticker
     """
     hist = yf.Ticker(ticker_symbol).history(period=period)
     if hist.empty or "Close" not in hist or hist["Close"].dropna().empty:
@@ -38,22 +48,22 @@ def get_stock_data(ticker_symbol="SPY", period="5d"):
 
 
 @st.cache_data(show_spinner="Fetching option chains…", ttl=900)
-def get_options_data(ticker_symbol):
-    """Download every call AND put option chain for a ticker, in parallel.
+def get_options_data(ticker_symbol: str) -> tuple[pd.DataFrame, tuple]:
+    """Download every call and put option chain for a ticker, in parallel.
 
-    Keyed by the ticker *string* (hashable) so the whole result is cached.
-    Returns a single long DataFrame tagged with an ``optionType`` column
-    ('C'/'P') plus the tuple of expiration dates. Chains are fetched
-    concurrently, which cuts wall-clock time roughly in proportion to the
-    worker count.
+    Args:
+        ticker_symbol: Stock ticker symbol
+
+    Returns:
+        Tuple of (combined options DataFrame, tuple of expiration dates)
     """
     expirations = tuple(yf.Ticker(ticker_symbol).options)
     if not expirations:
         return pd.DataFrame(), expirations
 
-    def fetch(date):
+    def fetch(date: str) -> Optional[pd.DataFrame]:
+        """Fetch option chain for a single expiration date."""
         try:
-            # Fresh Ticker per thread avoids sharing a non-thread-safe session.
             chain = yf.Ticker(ticker_symbol).option_chain(date)
             calls = chain.calls.copy()
             calls["optionType"] = "C"
@@ -75,19 +85,24 @@ def get_options_data(ticker_symbol):
 
 
 @st.cache_data(show_spinner=False)
-def prepare_options(options_data, spot_price, min_time_to_expiry=0.07):
-    """Blend to the out-of-the-money side, add TimeToExpiry / midPrice / liquidity.
+def prepare_options(
+    options_data: pd.DataFrame, 
+    spot_price: float, 
+    min_time_to_expiry: float = 0.07
+) -> pd.DataFrame:
+    """Prepare options data by selecting OTM contracts and computing derived fields.
 
-    A real vol surface is built from OTM options on each side (OTM puts below
-    spot, OTM calls above), because those are the liquid, informative quotes --
-    ITM options carry wide spreads and stale last prices. For each strike we
-    therefore keep the put when strike <= spot and the call when strike > spot,
-    leaving exactly one contract per (expiration, strike).
+    Selects out-of-the-money options (puts with strike <= spot, calls with strike > spot)
+    because these are typically more liquid and informative. Computes time to expiry,
+    mid-price, and relative bid-ask spread.
 
-    Strike-independent, so it runs once on the full chain (not per slider move).
-    TimeToExpiry uses a single ``now`` mapped over unique dates -- deterministic
-    and cheap. Liquidity columns are carried through so the app can filter them
-    in memory without recomputing IV.
+    Args:
+        options_data: Raw options DataFrame from yfinance
+        spot_price: Current underlying asset price
+        min_time_to_expiry: Minimum time to expiry in years (filters out very short-dated)
+
+    Returns:
+        Prepared DataFrame with OTM options and derived columns
     """
     if options_data.empty:
         return options_data
@@ -112,9 +127,7 @@ def prepare_options(options_data, spot_price, min_time_to_expiry=0.07):
     ask = df["ask"]
     mid = 0.5 * (bid + ask)
     quoted = (bid > 0) & (ask > 0)
-    # Use the bid/ask midpoint when both sides are quoted, else last traded price.
     df["midPrice"] = np.where(quoted, mid, df["lastPrice"])
-    # Relative spread in %, only meaningful when both sides are quoted.
     df["SpreadPct"] = np.where(quoted & (mid > 0), 100.0 * (ask - bid) / mid, np.nan)
     df["Volume"] = df.get("volume", pd.Series(index=df.index, dtype=float)).fillna(0)
     df["OpenInterest"] = df.get("openInterest", pd.Series(index=df.index, dtype=float)).fillna(0)
@@ -123,13 +136,22 @@ def prepare_options(options_data, spot_price, min_time_to_expiry=0.07):
 
 
 @st.cache_data(show_spinner="Computing implied volatilities…")
-def calculate_implied_volatility(prepared_options, spot_price, risk_free_rate, dividend_yield):
-    """Solve Black-Scholes implied vol for every OTM option in the chain.
+def calculate_implied_volatility(
+    prepared_options: pd.DataFrame,
+    spot_price: float,
+    risk_free_rate: float,
+    dividend_yield: float,
+) -> pd.DataFrame:
+    """Compute implied volatility for all options in the prepared dataset.
 
-    Uses the put inverter for puts and the call inverter for calls. Depends only
-    on (chain, spot, r, q) -- NOT on the strike / liquidity sliders -- so it is
-    computed once per parameter set and cached; the app then filters the result
-    in memory.
+    Args:
+        prepared_options: DataFrame with preprocessed options data
+        spot_price: Current underlying asset price
+        risk_free_rate: Risk-free interest rate
+        dividend_yield: Continuous dividend yield
+
+    Returns:
+        DataFrame with implied volatilities and relevant columns
     """
     if prepared_options.empty:
         return pd.DataFrame(columns=IV_COLUMNS)
@@ -153,19 +175,33 @@ def calculate_implied_volatility(prepared_options, spot_price, risk_free_rate, d
             continue
         if not (np.isfinite(T) and T > 0):
             continue
-        iv = f.Calculate_IV_Call_Put(S, strike, risk_free_rate, T, price, kind, dividend_yield)
+        iv = f.calculate_implied_volatility(S, strike, risk_free_rate, T, price, kind, dividend_yield)
         if np.isfinite(iv):
             rows.append((sym, strike, T, iv, kind, exp, vol, oi, spr))
 
     return pd.DataFrame(rows, columns=IV_COLUMNS)
 
 
-def filter_iv_data(iv_data, min_strike_price, max_strike_price,
-                   min_volume=0, min_open_interest=0, max_spread_pct=None):
-    """Filter an IV table by strike window and liquidity (cheap, in-memory).
+def filter_iv_data(
+    iv_data: pd.DataFrame,
+    min_strike_price: float,
+    max_strike_price: float,
+    min_volume: int = 0,
+    min_open_interest: int = 0,
+    max_spread_pct: Optional[float] = None,
+) -> pd.DataFrame:
+    """Filter implied volatility data by strike range and liquidity metrics.
 
-    Rows whose spread is unknown (last-price-only quotes) are kept regardless of
-    ``max_spread_pct`` -- we simply can't assess their spread.
+    Args:
+        iv_data: DataFrame with implied volatility data
+        min_strike_price: Minimum strike price
+        max_strike_price: Maximum strike price
+        min_volume: Minimum trading volume
+        min_open_interest: Minimum open interest
+        max_spread_pct: Maximum bid-ask spread percentage (None to disable)
+
+    Returns:
+        Filtered DataFrame matching the criteria
     """
     if iv_data.empty:
         return iv_data
