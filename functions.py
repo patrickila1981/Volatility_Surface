@@ -1,155 +1,268 @@
 
-from scipy.optimize import brentq
+"""Black-Scholes option pricing and implied volatility calculations."""
+
 from datetime import datetime
+from typing import Optional
+
 import numpy as np
+from scipy.optimize import brentq
 from scipy.stats import norm
 
 
-def Call_BS_Value(S, X, r, T, v, q):
-    # Calculates the value of a call option (Black-Scholes formula for call options with dividends)
-    # S is the share price at time T
-    # X is the strike price
-    # r is the risk-free interest rate
-    # T is the time to maturity in years (days/365)
-    # v is the volatility
-    # q is the dividend yield
+def black_scholes_call(
+    spot: float,
+    strike: float,
+    rate: float,
+    time_to_expiry: float,
+    vol: float,
+    dividend_yield: float,
+) -> float:
+    """Calculate the price of a European call option using Black-Scholes formula.
 
-    if S <= 0 or X <= 0:
-        return np.nan
-
-    # If expired or basically expired: price is intrinsic
-    if T <= 0:
-        return max(S - X, 0.0)
-
-    # If vol is basically zero: BS formula divides by ~0, so handle limit case
-    if v <= 0:
-        # In the zero-vol limit, the option is worth discounted intrinsic on the forward
-        return max(S*np.exp(-q*T) - X*np.exp(-r*T), 0.0)
-
-    d_1 = (np.log(S / X) + (r - q + v ** 2 * 0.5) * T) / (v * np.sqrt(T))
-    d_2 = d_1 - v * np.sqrt(T)
-    return S * np.exp(-q * T) * norm.cdf(d_1) - X * np.exp(-r * T) * norm.cdf(d_2)
-
-
-def call_price_bounds(S, X, r, T, q):
-    lower = max(S*np.exp(-q*T) - X*np.exp(-r*T), 0.0)
-    upper = S*np.exp(-q*T)
-    return lower, upper
-
-def put_price_bounds(S, X, r, T, q):
-    lower = max(X*np.exp(-r*T) - S*np.exp(-q*T), 0.0)
-    upper = X*np.exp(-r*T)
-    return lower, upper
-
-
-
-def Call_IV(S, X, r, T, Call_Price, q, a=1e-6, b=5.0, xtol=1e-6):
-    # Calculates the implied volatility for a call option with Brent's method
-    # The first four parameters are explained in the Call_BS_Value function
-    # Call_Price is the price of the call option
-    # q is the dividend yield
-    # Last three variables are needed for Brent's method
-    if T <= 0 or S <= 0 or X <= 0:
-        return np.nan
-
-    low, high = call_price_bounds(S, X, r, T, q)
-    if not (low <= Call_Price <= high):
-        return np.nan
-
-    def fcn(v):
-        return Call_Price - Call_BS_Value(S, X, r, T, v, q)
-
-    try:
-        result = brentq(fcn, a=a, b=b, xtol=xtol)
-        return np.nan if result <= xtol else result
-    except ValueError:
-        return np.nan
-
-
-
-def Put_BS_Value(S, X, r, T, v, q):
-    # Calculates the value of a put option (Black-Scholes formula for put options with dividends)
-    # The parameters are explained in the Call_BS_Value function
-
-    if S <= 0 or X <= 0:
-        return np.nan
-    if T <= 0:
-        return max(X - S, 0.0)
-    if v <= 0:
-        return max(X*np.exp(-r*T) - S*np.exp(-q*T), 0.0)
-
-    d_1 = (np.log(S / X) + (r - q + v ** 2 * 0.5) * T) / (v * np.sqrt(T))
-    d_2 = d_1 - v * np.sqrt(T)
-    return X * np.exp(-r * T) * norm.cdf(-d_2) - S * np.exp(-q * T) * norm.cdf(-d_1)
-
-
-def Put_IV(S, X, r, T, Put_Price, q, a=1e-6, b=5.0, xtol=1e-6):
-    # Calculates the implied volatility for a put option with Brent's method
-    # The first four parameters are explained in the Call_BS_Value function
-    # Put_Price is the price of the put option
-    # q is the dividend yield
-    # Last three variables are needed for Brent's method
-    if T <= 0 or S <= 0 or X <= 0:
-        return np.nan
-
-    low, high = put_price_bounds(S, X, r, T, q)
-    if not (low <= Put_Price <= high):
-        return np.nan
-
-    def fcn(v):
-        return Put_Price - Put_BS_Value(S, X, r, T, v, q)
-
-    try:
-        result = brentq(fcn, a=a, b=b, xtol=xtol)
-        return np.nan if result <= xtol else result
-    except ValueError:
-        return np.nan
-
-
-def Calculate_IV_Call_Put(S, X, r, T, Option_Price, Put_or_Call, q):
-    # This is a general function witch summarizes Call_IV and Put_IV (delivers the same results)
-    # Can be used for a Lambda function within Pandas
-    # The first four parameters are explained in the Call_BS_Value function
-    # Put_or_Call:
-    # 'C' returns the implied volatility of a call
-    # 'P' returns the implied volatility of a put
-    # Option_Price is the price of the option.
-    # q is the dividend yield
-
-    pc = str(Put_or_Call).upper()
-    if pc == 'C':
-        return Call_IV(S, X, r, T, Option_Price, q)
-    if pc == 'P':
-        return Put_IV(S, X, r, T, Option_Price, q)
-    else:
-        return np.nan
-
-
-def calculate_time_to_expiration(expiration_date_str: str, now: datetime = None) -> float:
-    """
-    Calculate the time to expiration in years from a reference instant.
-
-    Parameters:
-    expiration_date_str (str): Expiration date in the format 'YYYY-MM-DD'
-    now (datetime): Reference instant. Pass a single value when mapping over
-        many rows so every row shares the same "now" -- otherwise datetime.now()
-        is re-sampled per call and drifts, giving rows on the SAME expiration
-        date slightly different times-to-expiry.
+    Args:
+        spot: Current underlying asset price
+        strike: Option strike price
+        rate: Risk-free interest rate
+        time_to_expiry: Time to maturity in years
+        vol: Implied volatility
+        dividend_yield: Continuous dividend yield
 
     Returns:
-    float: Time to expiration in years (never negative)
+        Call option price, or NaN if inputs are invalid
     """
-    # Parse the expiration date string to a datetime object
+    if spot <= 0 or strike <= 0:
+        return np.nan
+
+    if time_to_expiry <= 0:
+        return max(spot - strike, 0.0)
+
+    if vol <= 0:
+        return max(spot * np.exp(-dividend_yield * time_to_expiry) 
+                   - strike * np.exp(-rate * time_to_expiry), 0.0)
+
+    sqrt_t = np.sqrt(time_to_expiry)
+    d1 = (np.log(spot / strike) + (rate - dividend_yield + 0.5 * vol ** 2) * time_to_expiry) / (vol * sqrt_t)
+    d2 = d1 - vol * sqrt_t
+
+    return spot * np.exp(-dividend_yield * time_to_expiry) * norm.cdf(d1) \
+           - strike * np.exp(-rate * time_to_expiry) * norm.cdf(d2)
+
+
+def call_price_bounds(
+    spot: float,
+    strike: float,
+    rate: float,
+    time_to_expiry: float,
+    dividend_yield: float,
+) -> tuple[float, float]:
+    """Return arbitrage bounds for a European call option price."""
+    lower = max(spot * np.exp(-dividend_yield * time_to_expiry) 
+                - strike * np.exp(-rate * time_to_expiry), 0.0)
+    upper = spot * np.exp(-dividend_yield * time_to_expiry)
+    return lower, upper
+
+
+def put_price_bounds(
+    spot: float,
+    strike: float,
+    rate: float,
+    time_to_expiry: float,
+    dividend_yield: float,
+) -> tuple[float, float]:
+    """Return arbitrage bounds for a European put option price."""
+    lower = max(strike * np.exp(-rate * time_to_expiry) 
+                - spot * np.exp(-dividend_yield * time_to_expiry), 0.0)
+    upper = strike * np.exp(-rate * time_to_expiry)
+    return lower, upper
+
+
+def implied_volatility_call(
+    spot: float,
+    strike: float,
+    rate: float,
+    time_to_expiry: float,
+    call_price: float,
+    dividend_yield: float,
+    vol_lower: float = 1e-6,
+    vol_upper: float = 5.0,
+    tolerance: float = 1e-6,
+) -> float:
+    """Calculate implied volatility for a European call option using Brent's method.
+
+    Args:
+        spot: Current underlying asset price
+        strike: Option strike price
+        rate: Risk-free interest rate
+        time_to_expiry: Time to maturity in years
+        call_price: Market price of the call option
+        dividend_yield: Continuous dividend yield
+        vol_lower: Lower bound for volatility search
+        vol_upper: Upper bound for volatility search
+        tolerance: Convergence tolerance
+
+    Returns:
+        Implied volatility, or NaN if no solution exists or inputs are invalid
+    """
+    if time_to_expiry <= 0 or spot <= 0 or strike <= 0:
+        return np.nan
+
+    low, high = call_price_bounds(spot, strike, rate, time_to_expiry, dividend_yield)
+    if not (low <= call_price <= high):
+        return np.nan
+
+    def objective(vol: float) -> float:
+        return call_price - black_scholes_call(spot, strike, rate, time_to_expiry, vol, dividend_yield)
+
+    try:
+        result = brentq(objective, a=vol_lower, b=vol_upper, xtol=tolerance)
+        return np.nan if result <= tolerance else result
+    except ValueError:
+        return np.nan
+
+
+
+def black_scholes_put(
+    spot: float,
+    strike: float,
+    rate: float,
+    time_to_expiry: float,
+    vol: float,
+    dividend_yield: float,
+) -> float:
+    """Calculate the price of a European put option using Black-Scholes formula.
+
+    Args:
+        spot: Current underlying asset price
+        strike: Option strike price
+        rate: Risk-free interest rate
+        time_to_expiry: Time to maturity in years
+        vol: Implied volatility
+        dividend_yield: Continuous dividend yield
+
+    Returns:
+        Put option price, or NaN if inputs are invalid
+    """
+    if spot <= 0 or strike <= 0:
+        return np.nan
+    if time_to_expiry <= 0:
+        return max(strike - spot, 0.0)
+    if vol <= 0:
+        return max(strike * np.exp(-rate * time_to_expiry) 
+                   - spot * np.exp(-dividend_yield * time_to_expiry), 0.0)
+
+    sqrt_t = np.sqrt(time_to_expiry)
+    d1 = (np.log(spot / strike) + (rate - dividend_yield + 0.5 * vol ** 2) * time_to_expiry) / (vol * sqrt_t)
+    d2 = d1 - vol * sqrt_t
+
+    return strike * np.exp(-rate * time_to_expiry) * norm.cdf(-d2) \
+           - spot * np.exp(-dividend_yield * time_to_expiry) * norm.cdf(-d1)
+
+
+def implied_volatility_put(
+    spot: float,
+    strike: float,
+    rate: float,
+    time_to_expiry: float,
+    put_price: float,
+    dividend_yield: float,
+    vol_lower: float = 1e-6,
+    vol_upper: float = 5.0,
+    tolerance: float = 1e-6,
+) -> float:
+    """Calculate implied volatility for a European put option using Brent's method.
+
+    Args:
+        spot: Current underlying asset price
+        strike: Option strike price
+        rate: Risk-free interest rate
+        time_to_expiry: Time to maturity in years
+        put_price: Market price of the put option
+        dividend_yield: Continuous dividend yield
+        vol_lower: Lower bound for volatility search
+        vol_upper: Upper bound for volatility search
+        tolerance: Convergence tolerance
+
+    Returns:
+        Implied volatility, or NaN if no solution exists or inputs are invalid
+    """
+    if time_to_expiry <= 0 or spot <= 0 or strike <= 0:
+        return np.nan
+
+    low, high = put_price_bounds(spot, strike, rate, time_to_expiry, dividend_yield)
+    if not (low <= put_price <= high):
+        return np.nan
+
+    def objective(vol: float) -> float:
+        return put_price - black_scholes_put(spot, strike, rate, time_to_expiry, vol, dividend_yield)
+
+    try:
+        result = brentq(objective, a=vol_lower, b=vol_upper, xtol=tolerance)
+        return np.nan if result <= tolerance else result
+    except ValueError:
+        return np.nan
+
+
+def calculate_implied_volatility(
+    spot: float,
+    strike: float,
+    rate: float,
+    time_to_expiry: float,
+    option_price: float,
+    option_type: str,
+    dividend_yield: float,
+) -> float:
+    """Calculate implied volatility for a call or put option.
+
+    This is a unified interface that dispatches to the appropriate function
+    based on option type.
+
+    Args:
+        spot: Current underlying asset price
+        strike: Option strike price
+        rate: Risk-free interest rate
+        time_to_expiry: Time to maturity in years
+        option_price: Market price of the option
+        option_type: 'C' for call, 'P' for put (case-insensitive)
+        dividend_yield: Continuous dividend yield
+
+    Returns:
+        Implied volatility, or NaN if inputs are invalid or option_type is unrecognized
+    """
+    option_type = str(option_type).upper()
+    if option_type == 'C':
+        return implied_volatility_call(spot, strike, rate, time_to_expiry, option_price, dividend_yield)
+    if option_type == 'P':
+        return implied_volatility_put(spot, strike, rate, time_to_expiry, option_price, dividend_yield)
+    return np.nan
+
+
+# Aliases for backward compatibility with existing tests and code
+Call_BS_Value = black_scholes_call
+Put_BS_Value = black_scholes_put
+Call_IV = implied_volatility_call
+Put_IV = implied_volatility_put
+Calculate_IV_Call_Put = calculate_implied_volatility
+
+
+def calculate_time_to_expiration(expiration_date_str: str, now: Optional[datetime] = None) -> float:
+    """Calculate the time to expiration in years from a reference instant.
+
+    Args:
+        expiration_date_str: Expiration date in the format 'YYYY-MM-DD'
+        now: Reference instant. Pass a single value when mapping over many rows
+            so every row shares the same "now" -- otherwise datetime.now() is
+            re-sampled per call and drifts, giving rows on the SAME expiration
+            date slightly different times-to-expiry.
+
+    Returns:
+        Time to expiration in years (never negative)
+    """
     expiration_date = datetime.strptime(expiration_date_str, "%Y-%m-%d")
 
-    # Reference instant (sampled once by the caller for consistency)
     if now is None:
         now = datetime.now()
 
-    # Calculate the number of days to expiration
     dt = expiration_date - now
-
-    # Convert seconds to years (use 365 for simplicity)
     T = dt.total_seconds() / (365.0 * 24 * 3600)
 
     return max(T, 0.0)
